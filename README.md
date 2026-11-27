@@ -6,6 +6,8 @@ NoneBot2 / OneBot v11 的 VR、PSP、VUP 入场与红包群订阅插件。默认
 - `https://psp.qianqiuzy.cn/gift/entry?cache=1`
 - `https://vup.qianqiuzy.cn/gift/entry?cache=1`
 
+入场与红包轮询使用 HTTP/2，自定义接口也需支持 HTTP/2。
+
 订阅、消息去重、待发送队列和重试状态持久化到 Redis，兼容 Redis **5.0.14.1**。
 只使用独立键前缀，不清空数据库、不迁移数据、不修改 Redis 服务配置。
 

@@ -1,4 +1,5 @@
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -6,6 +7,7 @@ import pytest
 from nonebot.adapters.onebot.v11 import Bot
 
 import nonebot_plugin_vrpsp_entry as plugin
+from nonebot_plugin_vrpsp_entry import client as entry_client
 from nonebot_plugin_vrpsp_entry.client import Client
 from nonebot_plugin_vrpsp_entry.config import Config
 from nonebot_plugin_vrpsp_entry.models import Names, parse_entries
@@ -26,9 +28,7 @@ def test_vup_default_and_explicit_source_selection():
 @pytest.mark.parametrize("url", [
     "https://vup.qianqiuzy.cn/gift/entry", "https://example.test/gift/entry",
 ])
-async def test_vup_http_contract_and_custom_url(url):
-    client = Client(Config(vrpsp_entry_vup_url=url))
-    assert client.http.trust_env is False
+async def test_vup_http_contract_and_custom_url(url, monkeypatch):
     body = {
         "mode": "cache",
         "cache": 1,
@@ -38,11 +38,18 @@ async def test_vup_http_contract_and_custom_url(url):
 
     def respond(request):
         assert str(request.url) == url + "?cache=1"
+        assert request.headers["User-Agent"] == "nonebot-plugin-vrpsp-entry/0.1"
         return httpx.Response(200, json=body)
 
-    await client.http.aclose()
-    client.http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    def create_client(**kwargs):
+        assert kwargs["http2"] is True
+        assert kwargs["http1"] is False
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(entry_client, "httpx", SimpleNamespace(AsyncClient=create_client))
+    client = Client(Config(vrpsp_entry_vup_url=url))
     try:
+        assert client.http.trust_env is False
         assert await client.fetch("vup") == parse_entries(body)
     finally:
         await client.close()

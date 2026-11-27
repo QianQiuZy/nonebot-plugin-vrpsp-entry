@@ -14,6 +14,8 @@ class Client:
         # 已知中国大陆接口直连，不继承宿主外网代理。
         self.http = httpx.AsyncClient(
             timeout=config.vrpsp_entry_http_timeout,
+            http2=True,
+            http1=False,
             trust_env=False,
             follow_redirects=False,
             headers={"User-Agent": "nonebot-plugin-vrpsp-entry/0.1"},
