@@ -1,6 +1,6 @@
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -13,6 +13,7 @@ from nonebot_plugin_vrpsp_entry.config import Config
 from nonebot_plugin_vrpsp_entry.models import Names, parse_entries
 from nonebot_plugin_vrpsp_entry.worker import Worker
 
+from .bots import notification_bot
 from .test_commands import group_event
 from .test_store import new_entry
 
@@ -61,8 +62,7 @@ async def test_vup_polling_failure_isolation_and_cross_source_dedup(store, faile
     await worker.store.close()
     worker.store = store
     worker.client = AsyncMock()
-    bot = MagicMock(spec=Bot)
-    bot.send_group_msg = AsyncMock(return_value={"message_id": 1})
+    bot = notification_bot(10)
     worker.bots = lambda: {"1": bot}
     await store.subscribe("10", "room", 263605, "1")
     await store.subscribe("10", "user", 1203217682, "1")

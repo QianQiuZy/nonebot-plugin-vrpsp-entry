@@ -1,11 +1,10 @@
 import gzip
 import json
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from nonebot.adapters.onebot.v11 import Bot
 
 from nonebot_plugin_vrpsp_entry import sending
 from nonebot_plugin_vrpsp_entry.client import Client
@@ -13,6 +12,7 @@ from nonebot_plugin_vrpsp_entry.config import Config
 from nonebot_plugin_vrpsp_entry.models import SHANGHAI, Names, parse_entries
 from nonebot_plugin_vrpsp_entry.worker import Worker
 
+from .bots import notification_bot
 from .test_store import new_entry, new_pocket
 
 
@@ -23,10 +23,109 @@ async def worker(store):
     instance.store = store
     instance.active.set()
     instance.client = AsyncMock()
-    bot = MagicMock(spec=Bot)
-    bot.send_group_msg = AsyncMock(return_value={"message_id": 1})
+    bot = notification_bot(10)
     instance.bots = lambda: {"1": bot}
     yield instance
+
+
+async def test_only_joined_subscribed_groups_receive_entries_and_pockets(worker, store):
+    bot = notification_bot("10", 12)
+    worker.bots = lambda: {"new": bot}
+    for group in ("10", "11"):
+        await store.subscribe(group, "room", 1820703922, "old")
+        await store.subscribe(group, "user", 1203217682, "old")
+        await store.subscribe_pocket(group, "battery", 100, "old")
+    original = await store.subscriptions()
+    entry, pocket = await new_entry(store), await new_pocket(store)
+    worker.client.fetch.return_value = [entry, pocket]
+
+    await worker.poll_once()
+    bot.call_api.assert_awaited_once_with("get_group_list", no_cache=True)
+    tasks = [task for _, task in await store.read(">")]
+    assert [(task["group"], task["key"]) for task in tasks] == [
+        ("10", entry.delivery_key("10")),
+        ("10", pocket.delivery_key("10")),
+    ]
+    await worker.send_once()
+    assert [call.kwargs["group_id"] for call in bot.send_group_msg.await_args_list] == [10, 10]
+    assert await store.subscriptions() == original
+
+
+async def test_leave_while_waiting_discards_pending_entry_and_unread_pocket(
+    worker, store, monkeypatch
+):
+    bot = worker.bots()["1"]
+    await store.subscribe("10", "room", 1820703922, "1")
+    await store.subscribe_pocket("10", "battery", 0, "1")
+    original = await store.subscriptions()
+    entry, pocket = await new_entry(store), await new_pocket(store)
+    await store.enqueue("10", entry, "pending")
+    message_id, _ = (await store.read(">"))[0]
+    await store.defer(message_id, 0)
+    await store.enqueue_pocket("10", pocket, "unread", "1")
+
+    @asynccontextmanager
+    async def left_group():
+        bot.call_api.return_value = []
+        yield
+
+    monkeypatch.setattr(sending.limiter, "slot", left_group)
+    await worker.send_once()
+    bot.send_group_msg.assert_not_awaited()
+    bot.call_api.assert_awaited_once_with("get_group_list", no_cache=True)
+    assert await store.redis.xlen(store.outbox) == 0
+    assert not await store.redis.hgetall(store.retry)
+    for event in (entry, pocket):
+        assert (
+            await store.redis.get(store.prefix + "seen:" + event.delivery_key("10"))
+            == "not_in_group"
+        )
+    assert await store.subscriptions() == original
+
+
+@pytest.mark.parametrize("bad_list", [RuntimeError("offline"), None, [{"group_id": 11}, {}]])
+async def test_group_lookup_failure_preserves_events_until_membership_is_known(
+    worker, store, bad_list
+):
+    bot = worker.bots()["1"]
+    bot.call_api.side_effect = [bad_list, bad_list]
+    await store.subscribe("10", "room", 1820703922, "1")
+    await store.subscribe_pocket("11", "battery", 0, "1")
+    worker.client.fetch.return_value = [await new_entry(store), await new_pocket(store)]
+    await worker.poll_once()
+    await worker.send_once()
+    bot.send_group_msg.assert_not_awaited()
+    retry = await store.redis.hkeys(store.retry)
+    assert len(retry) == await store.redis.xlen(store.outbox) == 2
+
+    for message_id in retry:
+        await store.defer(message_id, 0)
+    bot.call_api.side_effect = None
+    await worker.send_once()
+    bot.send_group_msg.assert_awaited_once()
+    assert bot.send_group_msg.await_args.kwargs["group_id"] == 10
+    assert await store.redis.xlen(store.outbox) == 0
+    assert not await store.redis.hgetall(store.retry)
+
+
+async def test_reconnect_during_group_lookup_does_not_use_old_connection_list(worker, store):
+    old, new = worker.bots()["1"], notification_bot()
+
+    async def reconnect(*args, **kwargs):
+        worker.bots = lambda: {"1": new}
+        return [{"group_id": 10}]
+
+    old.call_api.side_effect = reconnect
+    await store.subscribe("10", "user", 1203217682, "1")
+    await store.enqueue("10", await new_entry(store), "queued")
+    await worker.send_once()
+    message_id, _ = (await store.read("0"))[0]
+    await store.defer(message_id, 0)
+    await worker.send_once()
+    old.send_group_msg.assert_not_awaited()
+    new.send_group_msg.assert_not_awaited()
+    new.call_api.assert_awaited_once_with("get_group_list", no_cache=True)
+    assert await store.redis.xlen(store.outbox) == 0
 
 
 async def test_source_failure_does_not_block_psp_and_old_future_rows_skipped(worker, store):
@@ -54,9 +153,7 @@ async def test_cross_source_repeat_and_same_group_with_two_bots_sends_once(worke
     await store.subscribe("10", "user", 1203217682, "2")
     entry = await new_entry(store)
     worker.client.fetch.return_value = [entry]
-    first, second = MagicMock(spec=Bot), MagicMock(spec=Bot)
-    first.send_group_msg = AsyncMock(return_value={"message_id": 1})
-    second.send_group_msg = AsyncMock(return_value={"message_id": 2})
+    first, second = notification_bot(10), notification_bot(10)
     worker.bots = lambda: {"1": first, "2": second}
     for _ in range(3):
         await worker.poll_once()
@@ -74,7 +171,7 @@ async def test_send_failure_retains_pending_then_recovers(worker, store, result)
     await store.subscribe("10", "user", 1203217682, "1")
     entry = await new_entry(store)
     await store.enqueue("10", entry, "message")
-    bot = MagicMock(spec=Bot)
+    bot = notification_bot(10)
     bot.send_group_msg = AsyncMock()
     if isinstance(result, Exception):
         bot.send_group_msg.side_effect = result
@@ -128,8 +225,7 @@ async def test_replacement_bot_discards_backlog_but_uses_existing_subscriptions(
         # 跨号清理不等待尚未到期的重试退避。
         await store.defer(message_id, (await store.time_us()) / 1_000_000)
 
-    bot = MagicMock(spec=Bot)
-    bot.send_group_msg = AsyncMock(return_value={"message_id": 100})
+    bot = notification_bot(10)
     worker.bots = lambda: {"new_bot": bot}
     await worker.send_once()
     bot.send_group_msg.assert_not_awaited()
@@ -164,8 +260,7 @@ async def test_resubscribe_while_waiting_for_send_slot_does_not_revive_old_task(
 ):
     await store.subscribe("10", "user", 1203217682, "old_bot")
     await store.enqueue("10", await new_entry(store), "message", "new_bot")
-    bot = MagicMock(spec=Bot)
-    bot.send_group_msg = AsyncMock(return_value={"message_id": 100})
+    bot = notification_bot(10)
     worker.bots = lambda: {"new_bot": bot}
 
     @asynccontextmanager
@@ -185,8 +280,7 @@ async def test_resubscribe_while_waiting_for_send_slot_does_not_revive_old_task(
 @pytest.mark.parametrize("reconnect_id", ["new_bot", "other_bot"])
 async def test_offline_polling_remembers_task_account(worker, store, reconnect_id):
     await store.subscribe("10", "user", 1203217682, "old_bot")
-    bot = MagicMock(spec=Bot)
-    bot.send_group_msg = AsyncMock(return_value={"message_id": 1})
+    bot = notification_bot(10)
     worker.bots = lambda: {"new_bot": bot}
     worker.client.fetch.return_value = []
     await worker.poll_once()
@@ -220,9 +314,7 @@ async def test_poll_waits_for_first_bot_connection(worker, store):
 async def test_account_switch_while_waiting_for_send_slot_discards_task(worker, store, monkeypatch):
     await store.subscribe("10", "user", 1203217682, "old_bot")
     await store.enqueue("10", await new_entry(store), "message", "old_bot")
-    old_bot, new_bot = MagicMock(spec=Bot), MagicMock(spec=Bot)
-    old_bot.send_group_msg = AsyncMock(return_value={"message_id": 1})
-    new_bot.send_group_msg = AsyncMock(return_value={"message_id": 2})
+    old_bot, new_bot = notification_bot(10), notification_bot(10)
     worker.bots = lambda: {"old_bot": old_bot}
 
     @asynccontextmanager
@@ -306,8 +398,7 @@ async def test_large_pending_backlog_does_not_starve_fresh_messages(worker, stor
     await worker.send_once()
     await worker.send_once()
     assert await store.redis.hlen(store.retry) == 110
-    bot = MagicMock(spec=Bot)
-    bot.send_group_msg = AsyncMock(return_value={"message_id": 3})
+    bot = notification_bot(10)
     worker.bots = lambda: {"1": bot}
     await store.enqueue("10", await new_entry(store, offset=1_000_000), "fresh")
     await worker.send_once()

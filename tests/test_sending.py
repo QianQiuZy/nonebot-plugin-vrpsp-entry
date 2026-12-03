@@ -4,12 +4,12 @@ import time
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from nonebot.adapters.onebot.v11 import Bot
 
 from nonebot_plugin_vrpsp_entry import sending
 from nonebot_plugin_vrpsp_entry.config import Config
 from nonebot_plugin_vrpsp_entry.worker import Worker
 
+from .bots import notification_bot
 from .test_store import new_entry
 
 
@@ -47,7 +47,7 @@ async def test_group_notifications_batches_retries_and_replies_share_interval(st
     worker = Worker(Config())
     await worker.store.close()
     worker.store = store
-    bot = MagicMock(spec=Bot)
+    bot = notification_bot(10, 11, 12, 13)
     failed = False
 
     async def notify(**kwargs):
