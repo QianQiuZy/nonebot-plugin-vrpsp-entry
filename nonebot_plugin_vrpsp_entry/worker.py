@@ -117,6 +117,7 @@ class Worker:
         rooms: dict[int, set[str]] = {}
         users: dict[int, set[str]] = {}
         pockets: dict[str, set[str]] = {}
+        excluded: dict[int, set[str]] = {}
         for field in subscriptions:
             group, kind, identity = field.split(":")
             if joined is not None and group not in joined:
@@ -124,6 +125,8 @@ class Worker:
             if kind in {"room", "user"}:
                 index = rooms if kind == "room" else users
                 index.setdefault(int(identity), set()).add(group)
+            elif kind == "excluded_room":
+                excluded.setdefault(int(identity), set()).add(group)
             elif kind.removeprefix("pocket_") in POCKET_NAMES:
                 pockets.setdefault(kind.removeprefix("pocket_"), set()).add(group)
         for source, result in zip(sources, results, strict=True):
@@ -132,10 +135,11 @@ class Worker:
                 logger.warning("入场 {} 接口异常：{}", source.upper(), type(result).__name__)
                 continue
             for entry in result:
+                excluded_groups = excluded.get(entry.room_id, set())
                 if isinstance(entry, RedPocket):
                     if not entry.time_us <= now_us < entry.time_us + 600_000_000:
                         continue
-                    for group in sorted(pockets.get(entry.pocket_type, set())):
+                    for group in sorted(pockets.get(entry.pocket_type, set()) - excluded_groups):
                         await self.store.enqueue_pocket(
                             group, entry, self.names.pocket_message(entry), bot_id
                         )
@@ -143,7 +147,7 @@ class Worker:
                 if not now_us - 600_000_000 <= entry.time_us <= now_us:
                     continue
                 groups = rooms.get(entry.room_id, set()) | users.get(entry.uid, set())
-                for group in sorted(groups):
+                for group in sorted(groups - excluded_groups):
                     await self.store.enqueue(group, entry, self.names.message(entry), bot_id)
 
     @staticmethod
@@ -180,7 +184,7 @@ class Worker:
             if self.task_expired(message_id, task, now_us):
                 await self.store.finish(message_id, task, "expired")
                 continue
-            if not await self.store.has_matching_subscription(task):
+            if not await self.store.has_matching_subscription(task, self.names):
                 await self.store.finish(message_id, task, "cancelled")
                 continue
             current = self.current_bot()
@@ -214,10 +218,11 @@ class Worker:
                     if self.task_expired(message_id, task, await self.store.time_us()):
                         await self.store.finish(message_id, task, "expired")
                         continue
-                    if not await self.store.has_matching_subscription(task):
-                        continue
                     # 等待限速时缓存可能到期或更新；锁内只读缓存，绝不请求 OneBot 群列表。
                     member = await self.store.is_joined_group(checked_connection[0], task["group"])
+                    if not await self.store.has_matching_subscription(task, self.names):
+                        await self.store.finish(message_id, task, "cancelled")
+                        continue
                     current = self.current_bot()
                     if current is None:
                         await self.store.defer(message_id, now)

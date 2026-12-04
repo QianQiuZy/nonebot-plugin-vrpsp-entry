@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -145,6 +146,35 @@ class Names:
 
     def room(self, room_id: int) -> str:
         return self.rooms.get(room_id, f"房间{room_id}")
+
+    def legacy_room_excluded(self, task: dict, excluded: set[int]) -> bool:
+        for match in task["matches"]:
+            _, kind, identity = match["field"].split(":")
+            if kind == "room":
+                return int(identity) in excluded
+        if "pocket_type" in task:
+            when = EPOCH + timedelta(microseconds=int(task["expires_us"]) - 600_000_000)
+            return any(
+                RedPocket(room, task["pocket_type"], int(task["amount"]), when).delivery_key(
+                    task["group"]
+                )
+                == task["key"]
+                for room in excluded
+            )
+        # 旧版仅命中 UID 的任务只有正文保留房间名称；遇到同名或无法识别时避免误发。
+        match = re.search(
+            r"在[0-9]{2}:[0-9]{2}:[0-9]{2}进入了(.*)的直播间\Z", task["message"], re.S
+        )
+        if match is None:
+            return True
+        name = match.group(1)
+        candidates = {room for room, label in self.rooms.items() if label == name}
+        if name.startswith("房间"):
+            try:
+                candidates.add(parse_id(name.removeprefix("房间")))
+            except ValueError:
+                pass
+        return not candidates or bool(candidates & excluded)
 
     def message(self, entry: Entry) -> str:
         clock = entry.when.astimezone(SHANGHAI).strftime("%H:%M:%S")

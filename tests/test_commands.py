@@ -38,6 +38,8 @@ def group_event(text, user=99, role="admin", group=10):
         ("room_remove", "/入场房间订阅取消 1820703922"),
         ("user_remove", "/入场用户订阅取消 1048135385"),
         ("list", "/入场订阅列表"),
+        ("excluded_room_add", "/订阅房间排除 27628019"),
+        ("excluded_room_remove", "/订阅房间补回 27628019"),
     ],
 )
 async def test_roles_and_superuser_cannot_bypass_whitelist(app, monkeypatch, role, command, text):
@@ -102,6 +104,8 @@ async def test_bad_id_never_calls_redis(app, monkeypatch):
     [
         ("list", "/入场订阅列表", 308025580),
         ("public_list", "/入场订阅", 12345),
+        ("excluded_room_add", "/订阅房间排除 27628019", 308025580),
+        ("excluded_room_remove", "/订阅房间补回 27628019", 308025580),
         ("pocket_guard_add", "/舰长红包订阅", 308025580),
         ("pocket_battery_add", "/电池红包订阅 100", 308025580),
         ("pocket_gift_add", "/礼物红包订阅 100", 308025580),
@@ -369,3 +373,45 @@ async def test_public_empty_listing(app, monkeypatch):
             result={"message_id": 1},
         )
         ctx.should_pass_rule()
+
+
+async def test_exclusion_restore_commands_and_conflicts(app, store, monkeypatch):
+    monkeypatch.setattr(plugin.worker, "store", store)
+    room = "雨纪_Ameki（27628019）"
+
+    async def command(key, text, expected, user=308025580):
+        async with app.test_matcher(plugin.commands[key]) as ctx:
+            bot = ctx.create_bot(base=Bot, self_id="1")
+            event = group_event(text, user=user, group=42)
+            ctx.receive_event(bot, event)
+            ctx.should_call_send(event, expected, result={"message_id": 1})
+            ctx.should_pass_rule()
+
+    add = "/订阅房间排除 27628019"
+    restore = "/订阅房间补回 27628019"
+    await command("excluded_room_add", "/订阅房间排除 abc", "用法：/订阅房间排除 <房间号>")
+    await command("excluded_room_remove", "/订阅房间补回", "用法：/订阅房间补回 <房间号>")
+    await store.subscribe("42", "room", 27628019, "1")
+    await command(
+        "excluded_room_add", add, "设置冲突：本群已订阅该房间。请先使用 /入场房间订阅取消 27628019"
+    )
+    assert await store.unsubscribe("42", "room", 27628019)
+    await command("excluded_room_add", add, f"已排除房间：{room}")
+    await command("excluded_room_add", add, f"本群已排除房间：{room}")
+    await command(
+        "room_add",
+        "/入场房间订阅 27628019",
+        "设置冲突：本群已排除该房间。请先使用 /订阅房间补回 27628019",
+    )
+    await command("list", "/入场订阅列表", f"本群入场订阅：\n排除房间：{room}")
+    await command(
+        "public_list",
+        "/入场订阅",
+        "当前群聊订阅情况\n房间订阅：无\n用户订阅：无\n舰长红包订阅：无\n电池红包订阅：无"
+        "\n礼物红包订阅：无\n排除房间：雨纪_Ameki",
+        user=99,
+    )
+    await command("excluded_room_remove", restore, f"已补回房间：{room}")
+    await command("excluded_room_remove", restore, f"本群未排除房间：{room}")
+    assert await store.subscriptions("42") == {}
+    assert await store.subscribe("42", "room", 27628019, "1")

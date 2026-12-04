@@ -5,7 +5,7 @@ from redis.asyncio import Redis
 from redis.exceptions import ResponseError
 
 from .config import Config
-from .models import POCKET_NAMES, Entry, RedPocket
+from .models import POCKET_NAMES, Entry, Names, RedPocket
 
 LEASE_SECONDS = 60
 DEDUPE_SECONDS = 86400
@@ -34,6 +34,7 @@ redis.call('HSET', KEYS[1], 'state', 'ready')
 return redis.call('EXPIRE', KEYS[1], ARGV[2])
 """
 SUBSCRIBE = """
+if ARGV[3] and redis.call('HEXISTS', KEYS[1], ARGV[3]) == 1 then return -1 end
 local sub = cjson.decode(ARGV[2])
 local previous = redis.call('HGET', KEYS[1], ARGV[1])
 if previous then
@@ -46,10 +47,26 @@ redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(sub))
 if previous then return 2 end
 return 1
 """
+RESTORE_ROOM = """
+if redis.call('HDEL', KEYS[1], ARGV[1]) == 0 then return 0 end
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
+local cutoff = now - tonumber(ARGV[3]) * 1000000
+redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', string.format('%.0f', cutoff))
+redis.call('ZADD', KEYS[2], string.format('%.0f', now), ARGV[2])
+redis.call('EXPIRE', KEYS[2], ARGV[3])
+return 1
+"""
 ENQUEUE = """
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
 if redis.call('EXISTS', KEYS[3]) == 1 then return 0 end
 local task = cjson.decode(ARGV[5])
+if redis.call('HEXISTS', KEYS[2], task.group .. ':excluded_room:' .. task.room_id) == 1 then
+    return 0
+end
+local restored = redis.call('ZSCORE', KEYS[5], task.room_id)
+if restored and tonumber(ARGV[4]) <= tonumber(restored) then return 0 end
+task.event_us = ARGV[4]
 if task.expires_us then
     local clock = redis.call('TIME')
     local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
@@ -83,6 +100,10 @@ redis.call('XDEL', KEYS[3], ARGV[2])
 redis.call('HDEL', KEYS[4], ARGV[2])
 return 1
 """
+
+
+class RoomSubscriptionConflict(Exception):
+    """本群对同一房间只能选择直接订阅或排除。"""
 
 
 class Store:
@@ -163,12 +184,32 @@ class Store:
 
     async def subscribe(self, group: str, kind: str, identity: int, bot_id: str) -> bool:
         sub = json.dumps({"bot_id": bot_id, "token": uuid.uuid4().hex})
-        return bool(
-            await self.redis.eval(SUBSCRIBE, 1, self.subs, self.field(group, kind, identity), sub)
+        opposite = {"room": "excluded_room", "excluded_room": "room"}.get(kind)
+        conflict_fields = [self.field(group, opposite, identity)] if opposite else []
+        result = await self.redis.eval(
+            SUBSCRIBE, 1, self.subs, self.field(group, kind, identity), sub, *conflict_fields
         )
+        if result == -1:
+            raise RoomSubscriptionConflict
+        return bool(result)
 
     async def unsubscribe(self, group: str, kind: str, identity: int) -> bool:
+        if kind == "excluded_room":
+            return bool(
+                await self.redis.eval(
+                    RESTORE_ROOM,
+                    2,
+                    self.subs,
+                    self.restored_rooms_key(group),
+                    self.field(group, kind, identity),
+                    str(identity),
+                    DEDUPE_SECONDS,
+                )
+            )
         return bool(await self.redis.hdel(self.subs, self.field(group, kind, identity)))
+
+    def restored_rooms_key(self, group: str) -> str:
+        return f"{self.prefix}restored_rooms:{group}"
 
     async def subscribe_pocket(self, group: str, kind: str, minimum: int, bot_id: str) -> int:
         if kind not in POCKET_NAMES or type(minimum) is not int or not 0 <= minimum <= 2**53 - 1:
@@ -199,15 +240,19 @@ class Store:
         self, group: str, entry: Entry, message: str, bot_id: str | None = None
     ) -> bool:
         key = entry.delivery_key(group)
-        task = json.dumps({"group": group, "key": key, "message": message}, ensure_ascii=False)
+        task = json.dumps(
+            {"group": group, "room_id": str(entry.room_id), "key": key, "message": message},
+            ensure_ascii=False,
+        )
         return bool(
             await self.redis.eval(
                 ENQUEUE,
-                4,
+                5,
                 self.lease,
                 self.subs,
                 self.prefix + "seen:" + key,
                 self.outbox,
+                self.restored_rooms_key(group),
                 self.owner,
                 self.field(group, "room", entry.room_id),
                 self.field(group, "user", entry.uid),
@@ -235,6 +280,7 @@ class Store:
         task = json.dumps(
             {
                 "group": group,
+                "room_id": str(pocket.room_id),
                 "key": key,
                 "message": message,
                 "pocket_type": pocket.pocket_type,
@@ -246,11 +292,12 @@ class Store:
         return bool(
             await self.redis.eval(
                 ENQUEUE,
-                4,
+                5,
                 self.lease,
                 self.subs,
                 self.prefix + "seen:" + key,
                 self.outbox,
+                self.restored_rooms_key(group),
                 self.owner,
                 self.field(group, "pocket_" + pocket.pocket_type, 0),
                 "",
@@ -261,13 +308,39 @@ class Store:
             )
         )
 
-    async def has_matching_subscription(self, task: dict) -> bool:
+    async def has_matching_subscription(self, task: dict, names: Names | None = None) -> bool:
         matches = task["matches"]
-        rows = await self.redis.hmget(self.subs, [match["field"] for match in matches])
-        # 订阅有效性只按 token 校验；任务所属账号由发送端另行检查。
+        group = task["group"]
+        fields = [match["field"] for match in matches]
+        if "room_id" in task:
+            exclusion = self.field(group, "excluded_room", int(task["room_id"]))
+            async with self.redis.pipeline() as pipe:
+                pipe.hmget(self.subs, [exclusion, *fields])
+                pipe.zscore(self.restored_rooms_key(group), task["room_id"])
+                (excluded, *rows), restored = await pipe.execute()
+            if excluded is not None or (restored is not None and int(task["event_us"]) <= restored):
+                return False
+        else:
+            # 升级前的队列没有独立房间号。只有本群存在排除规则才需要识别原房间。
+            async with self.redis.pipeline() as pipe:
+                pipe.hgetall(self.subs)
+                pipe.zrange(self.restored_rooms_key(group), 0, -1)
+                subs, restored_rooms = await pipe.execute()
+            excluded_rooms = {
+                int(field.rsplit(":", 1)[1])
+                for field in subs
+                if field.startswith(f"{group}:excluded_room:")
+            }
+            # 这些旧任务早于本版本的补回操作，不能在补回后重新发出。
+            excluded_rooms.update(map(int, restored_rooms))
+            if excluded_rooms and (
+                names is None or names.legacy_room_excluded(task, excluded_rooms)
+            ):
+                return False
+            rows = [subs.get(field) for field in fields]
         return any(
-            value and json.loads(value)["token"] == match["token"]
-            for match, value in zip(matches, rows, strict=True)
+            row and json.loads(row)["token"] == match["token"]
+            for match, row in zip(matches, rows, strict=True)
         )
 
     async def retry_due(self, message_id: str, now: float) -> bool:

@@ -625,7 +625,64 @@ async def test_pocket_waiting_send_slot_rechecks_validity(worker, store, monkeyp
     monkeypatch.setattr(sending.limiter, "slot", changed)
     await worker.send_once()
     bot.send_group_msg.assert_not_awaited()
-    await worker.send_once()  # Cancellation after acquiring a slot cleans up on the next scan.
+    await worker.send_once()
+    assert await store.redis.xlen(store.outbox) == 0
+
+
+async def test_room_exclusion_and_restore_filter_only_this_group_and_room(worker, store):
+    room, other_room = 27628019, 1820703922
+    bot = notification_bot(10, 11)
+    worker.bots = lambda: {"1": bot}
+    kinds = ("guard", "battery", "gift")
+    for group in ("10", "11"):
+        await store.subscribe(group, "user", 1203217682, "1")
+        for kind in kinds:
+            await store.subscribe_pocket(group, kind, 0, "1")
+    assert await store.subscribe("10", "excluded_room", room, "1")
+    events = [await new_entry(store, room=room)]
+    events += [await new_pocket(store, kind=kind, room=room) for kind in kinds]
+    other = [await new_entry(store, room=other_room), await new_pocket(store, room=other_room)]
+    worker.client.fetch.return_value = events + other
+    await worker.poll_once()
+    pending = await store.read(">")
+    assert len(pending) == 8
+    assert all(t["room_id"] != str(room) or t["group"] == "11" for _, t in pending)
+
+    assert await store.unsubscribe("10", "excluded_room", room)
+    # 上游重复返回原先被排除的事件，同时返回补回后的四条新事件。
+    fresh = [await new_entry(store, room=room)]
+    fresh += [await new_pocket(store, kind=kind, room=room) for kind in kinds]
+    worker.client.fetch.return_value = events + other + fresh
+    await worker.poll_once()
+    await worker.send_once()
+    groups = [call.kwargs["group_id"] for call in bot.send_group_msg.await_args_list]
+    assert groups.count(10) == 6 and groups.count(11) == 10
+    for event in events:
+        assert await store.redis.get(store.prefix + "seen:" + event.delivery_key("10")) is None
+    assert await store.redis.xlen(store.outbox) == 0
+
+
+@pytest.mark.parametrize("restore", [False, True])
+async def test_queued_notifications_obey_exclusion_changed_in_send_slot(
+    worker, store, monkeypatch, restore
+):
+    room = 27628019
+    await store.subscribe("10", "user", 1203217682, "1")
+    await store.subscribe_pocket("10", "battery", 0, "1")
+    entry, pocket = await new_entry(store, room=room), await new_pocket(store, room=room)
+    assert await store.enqueue("10", entry, "entry")
+    assert await store.enqueue_pocket("10", pocket, "pocket", "1")
+
+    @asynccontextmanager
+    async def change():
+        assert await store.subscribe("10", "excluded_room", room, "1")
+        if restore:
+            assert await store.unsubscribe("10", "excluded_room", room)
+        yield
+
+    monkeypatch.setattr(sending.limiter, "slot", change)
+    await worker.send_once()
+    worker.bots()["1"].send_group_msg.assert_not_awaited()
     assert await store.redis.xlen(store.outbox) == 0
 
 

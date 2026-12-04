@@ -3,8 +3,8 @@ import json
 from datetime import timedelta
 
 from nonebot_plugin_vrpsp_entry.config import Config
-from nonebot_plugin_vrpsp_entry.models import EPOCH, Entry, RedPocket
-from nonebot_plugin_vrpsp_entry.store import CONSUMER_GROUP, Store
+from nonebot_plugin_vrpsp_entry.models import EPOCH, Entry, Names, RedPocket
+from nonebot_plugin_vrpsp_entry.store import CONSUMER_GROUP, RoomSubscriptionConflict, Store
 
 
 async def new_entry(store, offset=0, room=1820703922, uid=1203217682):
@@ -180,3 +180,63 @@ async def test_group_listing_and_isolation(store):
     assert await store.subscriptions("10") == {}
     assert await store.redis.get("unrelated:sentinel") == "keep"
     assert int(json.loads((await store.redis.hgetall(store.subs))["100:room:2"])["since_us"]) > 0
+
+
+async def test_room_exclusion_conflicts_atomically_and_survives_restart(store, redis_url):
+    room = 2**64 - 1
+    results = await asyncio.gather(
+        store.subscribe("10", "room", room, "1"),
+        store.subscribe("10", "excluded_room", room, "1"),
+        return_exceptions=True,
+    )
+    assert sum(result is True for result in results) == 1
+    assert sum(isinstance(result, RoomSubscriptionConflict) for result in results) == 1
+    if results[0] is True:
+        assert await store.unsubscribe("10", "room", room)
+        assert await store.subscribe("10", "excluded_room", room, "1")
+    assert await store.subscribe("11", "room", room, "1")
+    assert await store.subscribe("10", "user", 1203217682, "1")
+    assert await store.subscribe_pocket("10", "gift", 0, "1")
+    restarted = Store(Config(vrpsp_entry_redis_url=redis_url, vrpsp_entry_key_prefix=store.prefix))
+    try:
+        assert f"10:excluded_room:{room}" in await restarted.subscriptions("10")
+        entry, pocket = (
+            await new_entry(store, room=room),
+            await new_pocket(store, kind="gift", room=room),
+        )
+        # 即使沿用旧轮询快照，入队的 Lua 也按当前排除/补回状态筛选。
+        assert not await store.enqueue("10", entry, "blocked")
+        assert not await store.enqueue_pocket("10", pocket, "blocked")
+        assert await store.enqueue("11", entry, "unaffected")
+        assert await restarted.unsubscribe("10", "excluded_room", room)
+        assert not await store.enqueue("10", entry, "old")
+        assert not await store.enqueue_pocket("10", pocket, "old")
+        assert await store.enqueue("10", await new_entry(store, room=room), "new")
+    finally:
+        await restarted.close()
+
+
+async def test_pre_upgrade_tasks_without_room_id_obey_exclusions_and_restores(store):
+    names = Names()
+    room, other = 27628019, 1820703922
+    await store.subscribe("10", "user", 1203217682, "1")
+    await store.subscribe_pocket("10", "battery", 0, "1")
+    await store.subscribe("10", "room", other, "1")
+    for identity in (room, other):
+        entry, pocket = (
+            await new_entry(store, room=identity),
+            await new_pocket(store, room=identity),
+        )
+        assert await store.enqueue("10", entry, names.message(entry))
+        assert await store.enqueue_pocket("10", pocket, names.pocket_message(pocket))
+    legacy = []
+    for _, task in await store.read(">"):
+        task.pop("event_us")
+        identity = int(task.pop("room_id"))
+        legacy.append((identity, task))
+    assert await store.subscribe("10", "excluded_room", room, "1")
+    for identity, task in legacy:
+        assert await store.has_matching_subscription(task, names) == (identity == other)
+    assert await store.unsubscribe("10", "excluded_room", room)
+    for identity, task in legacy:
+        assert await store.has_matching_subscription(task, names) == (identity == other)

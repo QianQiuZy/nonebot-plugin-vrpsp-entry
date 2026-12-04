@@ -9,7 +9,7 @@ from redis.exceptions import RedisError
 from . import sending
 from .config import is_allowed
 from .models import POCKET_NAMES, parse_id, parse_price
-from .store import Store
+from .store import RoomSubscriptionConflict, Store
 from .worker import Worker
 
 DENIED = "无权限订阅，请联系千秋紫莹"
@@ -34,9 +34,14 @@ def register(worker: Worker) -> dict:
         await group_only(matcher, event)
 
     def management(kind: str, remove: bool):
-        noun = "房间" if kind == "room" else "用户"
-        name = f"入场{noun}{'订阅取消' if remove else '订阅'}"
-        aliases = {f"入场{noun}取消"} if remove else set()
+        noun = "用户" if kind == "user" else "房间"
+        exclude = kind == "excluded_room"
+        if exclude:
+            name = "订阅房间补回" if remove else "订阅房间排除"
+            aliases = set()
+        else:
+            name = f"入场{noun}{'订阅取消' if remove else '订阅'}"
+            aliases = {f"入场{noun}取消"} if remove else set()
         command = on_command(name, aliases=aliases, force_whitespace=True, priority=10, block=True)
         command.handle()(check)
 
@@ -51,26 +56,34 @@ def register(worker: Worker) -> dict:
                 identity = parse_id(args.extract_plain_text().strip())
             except ValueError:
                 await sending.finish(
-                    matcher, f"用法：/{name} <{'房间号' if kind == 'room' else 'UID'}>"
+                    matcher, f"用法：/{name} <{'UID' if kind == 'user' else '房间号'}>"
                 )
-            display = worker.names.room(identity) if kind == "room" else worker.names.user(identity)
+            display = worker.names.user(identity) if kind == "user" else worker.names.room(identity)
             try:
                 if remove:
                     changed = await worker.store.unsubscribe(str(event.group_id), kind, identity)
                     text = "已取消订阅" if changed else "本群未订阅"
+                    if exclude:
+                        text = "已补回" if changed else "本群未排除"
                 else:
                     changed = await worker.store.subscribe(
                         str(event.group_id), kind, identity, bot.self_id
                     )
                     text = "已订阅" if changed else "本群已订阅"
+                    if exclude:
+                        text = "已排除" if changed else "本群已排除"
+            except RoomSubscriptionConflict:
+                reason = "本群已订阅该房间" if exclude else "本群已排除该房间"
+                undo = "入场房间订阅取消" if exclude else "订阅房间补回"
+                await sending.finish(matcher, f"设置冲突：{reason}。请先使用 /{undo} {identity}")
             except RedisError:
                 await sending.finish(matcher, "Redis 暂不可用，请稍后查询或重试")
-            suffix = "；仅推送订阅后的新入场" if changed and not remove else ""
+            suffix = "；仅推送订阅后的新入场" if changed and not remove and not exclude else ""
             await sending.finish(matcher, f"{text}{noun}：{display}（{identity}）{suffix}")
 
         return command
 
-    for kind in ("room", "user"):
+    for kind in ("room", "user", "excluded_room"):
         for remove in (False, True):
             commands[f"{kind}_{'remove' if remove else 'add'}"] = management(kind, remove)
 
@@ -141,9 +154,9 @@ def register(worker: Worker) -> dict:
             else:
                 identity = int(value)
                 name = (
-                    worker.names.room(identity) if kind == "room" else worker.names.user(identity)
+                    worker.names.user(identity) if kind == "user" else worker.names.room(identity)
                 )
-                label = "房间" if kind == "room" else "用户"
+                label = {"room": "房间", "user": "用户", "excluded_room": "排除房间"}[kind]
                 line = f"\n{label}：{name}（{identity}）"
             if len(text) + len(line) > 1800:
                 await sending.send(matcher, text)
@@ -162,7 +175,7 @@ def register(worker: Worker) -> dict:
             rows = await worker.store.subscriptions(str(event.group_id))
         except RedisError:
             await sending.finish(matcher, "Redis 暂不可用，请稍后再试")
-        rooms, users = [], []
+        rooms, users, excluded_rooms = [], [], []
         for field in sorted(rows):
             _, kind, value = field.split(":")
             identity = int(value)
@@ -170,6 +183,8 @@ def register(worker: Worker) -> dict:
                 rooms.append(worker.names.room(identity))
             elif kind == "user":
                 users.append(worker.names.user(identity))
+            elif kind == "excluded_room":
+                excluded_rooms.append(worker.names.room(identity))
         text = (
             "当前群聊订阅情况\n"
             f"房间订阅：{'、'.join(rooms) if rooms else '无'}\n"
@@ -178,6 +193,8 @@ def register(worker: Worker) -> dict:
         for kind, label in POCKET_NAMES.items():
             subscription = rows.get(Store.field(str(event.group_id), "pocket_" + kind, 0))
             text += f"\n{label}订阅：{pocket_setting(kind, subscription)}"
+        if excluded_rooms:
+            text += f"\n排除房间：{'、'.join(excluded_rooms)}"
         # 大量订阅时分段，仍只显示当前群的名称。
         while len(text) > 1800:
             await sending.send(matcher, text[:1800])
