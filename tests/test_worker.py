@@ -1,7 +1,8 @@
+import asyncio
 import gzip
 import json
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -46,8 +47,15 @@ async def test_only_joined_subscribed_groups_receive_entries_and_pockets(worker,
         ("10", entry.delivery_key("10")),
         ("10", pocket.delivery_key("10")),
     ]
+    key = store.group_list_key("new")
+    assert 10_790 <= await store.redis.ttl(key) <= 10_800
+    await store.redis.expire(key, 30)  # 模拟只余 30 秒，使用缓存不能延长有效期。
+    bot.call_api.return_value = [{"group_id": 11}]
+    await worker.poll_once()
     await worker.send_once()
     assert [call.kwargs["group_id"] for call in bot.send_group_msg.await_args_list] == [10, 10]
+    bot.call_api.assert_awaited_once_with("get_group_list", no_cache=True)
+    assert 0 < await store.redis.ttl(key) <= 30
     assert await store.subscriptions() == original
 
 
@@ -66,13 +74,16 @@ async def test_leave_while_waiting_discards_pending_entry_and_unread_pocket(
 
     @asynccontextmanager
     async def left_group():
+        # 等待发送锁期间缓存到期，另一轮轮询刷新后确认已退群。
+        await store.redis.expire(store.group_list_key("1"), 0)
         bot.call_api.return_value = []
+        await worker.refresh_group_list(("1", bot))
         yield
 
     monkeypatch.setattr(sending.limiter, "slot", left_group)
     await worker.send_once()
     bot.send_group_msg.assert_not_awaited()
-    bot.call_api.assert_awaited_once_with("get_group_list", no_cache=True)
+    assert bot.call_api.await_count == 2
     assert await store.redis.xlen(store.outbox) == 0
     assert not await store.redis.hgetall(store.retry)
     for event in (entry, pocket):
@@ -85,10 +96,10 @@ async def test_leave_while_waiting_discards_pending_entry_and_unread_pocket(
 
 @pytest.mark.parametrize("bad_list", [RuntimeError("offline"), None, [{"group_id": 11}, {}]])
 async def test_group_lookup_failure_preserves_events_until_membership_is_known(
-    worker, store, bad_list
+    worker, store, bad_list, monkeypatch
 ):
     bot = worker.bots()["1"]
-    bot.call_api.side_effect = [bad_list, bad_list]
+    bot.call_api.side_effect = [bad_list]
     await store.subscribe("10", "room", 1820703922, "1")
     await store.subscribe_pocket("11", "battery", 0, "1")
     worker.client.fetch.return_value = [await new_entry(store), await new_pocket(store)]
@@ -102,6 +113,22 @@ async def test_group_lookup_failure_preserves_events_until_membership_is_known(
         await store.defer(message_id, 0)
     bot.call_api.side_effect = None
     await worker.send_once()
+    await worker.poll_once()
+    bot.call_api.assert_awaited_once_with("get_group_list", no_cache=True)
+    bot.send_group_msg.assert_not_awaited()
+    assert 10_790 <= await store.redis.ttl(store.group_list_key("1")) <= 10_800
+    assert len(await store.redis.hkeys(store.retry)) == 2
+
+    # 模拟下一窗口，旧任务按原有效期清理，新事件使用恢复后的群列表。
+    await store.redis.expire(store.group_list_key("1"), 0)
+    later = await store.time_us() + 10_800_000_000
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "time_us", AsyncMock(return_value=later))
+        await worker.send_once()
+    worker.client.fetch.return_value = [await new_entry(store), await new_pocket(store)]
+    await worker.poll_once()
+    await worker.send_once()
+    assert bot.call_api.await_count == 2
     bot.send_group_msg.assert_awaited_once()
     assert bot.send_group_msg.await_args.kwargs["group_id"] == 10
     assert await store.redis.xlen(store.outbox) == 0
@@ -124,8 +151,77 @@ async def test_reconnect_during_group_lookup_does_not_use_old_connection_list(wo
     await worker.send_once()
     old.send_group_msg.assert_not_awaited()
     new.send_group_msg.assert_not_awaited()
-    new.call_api.assert_awaited_once_with("get_group_list", no_cache=True)
-    assert await store.redis.xlen(store.outbox) == 0
+    new.call_api.assert_not_awaited()
+    old.call_api.assert_awaited_once_with("get_group_list", no_cache=True)
+    assert await store.joined_groups("1") is None
+    assert await store.redis.xlen(store.outbox) == 1
+
+
+async def test_slow_group_refresh_is_shared_and_does_not_hold_command_send_lock(
+    worker, store, monkeypatch
+):
+    bot = worker.bots()["1"]
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_lookup(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return [{"group_id": 10}]
+
+    bot.call_api.side_effect = slow_lookup
+    await store.subscribe("10", "user", 1203217682, "1")
+    await store.enqueue("10", await new_entry(store), "entry", "1")
+    worker.client.fetch.return_value = []
+    sender = asyncio.create_task(worker.send_once())
+    await asyncio.wait_for(started.wait(), 2)
+    poll_refresh_started = asyncio.Event()
+    refresh = worker.refresh_group_list
+
+    async def poll_refresh(connection):
+        poll_refresh_started.set()
+        await refresh(connection)
+
+    monkeypatch.setattr(worker, "refresh_group_list", poll_refresh)
+    poller = asyncio.create_task(worker.poll_once())
+    matcher = MagicMock(finish=AsyncMock())
+    try:
+        await asyncio.wait_for(poll_refresh_started.wait(), 2)
+        await asyncio.wait_for(sending.finish(matcher, "reply"), 1)
+        matcher.finish.assert_awaited_once_with("reply")
+        bot.send_group_msg.assert_not_awaited()
+    finally:
+        release.set()
+        await asyncio.gather(sender, poller)
+    bot.call_api.assert_awaited_once_with("get_group_list", no_cache=True)
+    bot.send_group_msg.assert_awaited_once()
+
+
+async def test_cached_groups_survive_restart_and_are_isolated_by_account(worker, store, redis_url):
+    first = worker.bots()["1"]
+    await worker.refresh_group_list(("1", first))
+    await store.release()
+    reconnected, other = notification_bot(11), notification_bot(12)
+    bots = {"2": other}
+    restarted = Worker(
+        Config(vrpsp_entry_redis_url=redis_url, vrpsp_entry_key_prefix=store.prefix),
+        bots=lambda: bots,
+    )
+    try:
+        assert await restarted.store.acquire()
+        await restarted.refresh_group_list(("2", other))
+        assert await restarted.store.joined_groups("2") == {"12"}
+        bots.clear()
+        bots["1"] = reconnected
+        await restarted.store.subscribe("10", "user", 1203217682, "1")
+        await restarted.store.enqueue("10", await new_entry(restarted.store), "entry", "1")
+        await restarted.send_once()
+        reconnected.send_group_msg.assert_awaited_once()
+        reconnected.call_api.assert_not_awaited()
+        first.call_api.assert_awaited_once_with("get_group_list", no_cache=True)
+        other.call_api.assert_awaited_once_with("get_group_list", no_cache=True)
+    finally:
+        await restarted.store.release()
+        await restarted.store.close()
 
 
 async def test_source_failure_does_not_block_psp_and_old_future_rows_skipped(worker, store):

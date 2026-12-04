@@ -9,6 +9,7 @@ from .models import POCKET_NAMES, Entry, RedPocket
 
 LEASE_SECONDS = 60
 DEDUPE_SECONDS = 86400
+GROUP_LIST_TTL_SECONDS = 3 * 60 * 60
 CONSUMER_GROUP = "delivery"
 CONSUMER = "sender"
 
@@ -19,6 +20,18 @@ return redis.call('EXPIRE', KEYS[1], ARGV[2])
 RELEASE = """
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
 return redis.call('DEL', KEYS[1])
+"""
+RESERVE_GROUP_LIST = """
+if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+redis.call('HSET', KEYS[1], 'state', ARGV[1])
+redis.call('EXPIRE', KEYS[1], ARGV[2])
+return 1
+"""
+SAVE_GROUP_LIST = """
+if redis.call('HGET', KEYS[1], 'state') ~= ARGV[1] then return 0 end
+for i = 3, #ARGV do redis.call('HSET', KEYS[1], ARGV[i], '1') end
+redis.call('HSET', KEYS[1], 'state', 'ready')
+return redis.call('EXPIRE', KEYS[1], ARGV[2])
 """
 SUBSCRIBE = """
 local sub = cjson.decode(ARGV[2])
@@ -109,6 +122,40 @@ class Store:
     async def time_us(self) -> int:
         seconds, microseconds = await self.redis.time()
         return seconds * 1_000_000 + microseconds
+
+    def group_list_key(self, bot_id: str) -> str:
+        return f"{self.prefix}group_list:{bot_id}"
+
+    async def reserve_group_list(self, bot_id: str) -> bool:
+        return bool(
+            await self.redis.eval(
+                RESERVE_GROUP_LIST,
+                1,
+                self.group_list_key(bot_id),
+                self.owner,
+                GROUP_LIST_TTL_SECONDS,
+            )
+        )
+
+    async def save_group_list(self, bot_id: str, groups: set[str]) -> None:
+        await self.redis.eval(
+            SAVE_GROUP_LIST,
+            1,
+            self.group_list_key(bot_id),
+            self.owner,
+            GROUP_LIST_TTL_SECONDS,
+            *groups,
+        )
+
+    async def joined_groups(self, bot_id: str) -> set[str] | None:
+        fields = await self.redis.hgetall(self.group_list_key(bot_id))
+        if fields.pop("state", None) != "ready":
+            return None
+        return set(fields)
+
+    async def is_joined_group(self, bot_id: str, group: str) -> bool | None:
+        state, member = await self.redis.hmget(self.group_list_key(bot_id), ["state", group])
+        return member is not None if state == "ready" else None
 
     @staticmethod
     def field(group: str, kind: str, identity: int) -> str:

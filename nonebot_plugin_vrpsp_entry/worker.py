@@ -27,6 +27,7 @@ class Worker:
         self.tasks: list[asyncio.Task] = []
         self.pending_cursor = "0"
         self.last_bot_id: str | None = None
+        self.group_list_lock = asyncio.Lock()
 
     def current_bot(self) -> tuple[str, Bot] | None:
         for identity, bot in self.bots().items():
@@ -35,16 +36,24 @@ class Worker:
                 return identity, bot
         return None
 
-    @staticmethod
-    async def joined_groups(bot: Bot) -> set[str] | None:
-        try:
-            rows = await asyncio.wait_for(bot.call_api("get_group_list", no_cache=True), timeout=10)
-            if not isinstance(rows, list):
-                raise ValueError("invalid group list")
-            return {str(parse_id(str(row["group_id"]))) for row in rows}
-        except Exception as exc:
-            logger.warning("无法获取当前 QQ 的群列表：{}", type(exc).__name__)
-            return None
+    async def refresh_group_list(self, connection: tuple[str, Bot]) -> None:
+        bot_id, bot = connection
+        # 轮询与发送等待同一次刷新；Redis 按 QQ 记录查询窗口，重启后仍有效。
+        async with self.group_list_lock:
+            if self.current_bot() != connection or not await self.store.reserve_group_list(bot_id):
+                return
+            try:
+                rows = await asyncio.wait_for(
+                    bot.call_api("get_group_list", no_cache=True), timeout=10
+                )
+                if not isinstance(rows, list):
+                    raise ValueError("invalid group list")
+                groups = {str(parse_id(str(row["group_id"]))) for row in rows}
+            except Exception as exc:
+                logger.warning("无法获取当前 QQ 的群列表：{}", type(exc).__name__)
+                return
+            if self.current_bot() == connection:
+                await self.store.save_group_list(bot_id, groups)
 
     async def start(self) -> None:
         if self.tasks:
@@ -98,7 +107,10 @@ class Worker:
         subscriptions = await self.store.subscriptions()
         current = self.current_bot()
         bot_id = self.last_bot_id
-        joined = await self.joined_groups(current[1]) if current and subscriptions else None
+        joined = None
+        if current and subscriptions:
+            await self.refresh_group_list(current)
+            joined = await self.store.joined_groups(current[0])
         if self.current_bot() != current:
             return
         now_us = await self.store.time_us()
@@ -158,8 +170,6 @@ class Worker:
         pending = await self.store.read(self.pending_cursor)
         self.pending_cursor = pending[-1][0] if len(pending) == 100 else "0"
         fresh = await self.store.read(">")
-        checked_connection = None
-        joined: set[str] | None = None
         for message_id, task in pending + fresh:
             if not await self.store.renew():
                 self.active.clear()
@@ -179,21 +189,24 @@ class Worker:
             ):
                 await self.store.finish(message_id, task, "account_changed")
                 continue
-            # 同一批积压中，已确认不在的群无需再查群列表或等待发送间隔。
-            if current == checked_connection and joined is not None and task["group"] not in joined:
-                await self.store.finish(message_id, task, "not_in_group")
+            due = await self.store.retry_due(message_id, now)
+            member = None
+            if current is not None:
+                member = await self.store.is_joined_group(current[0], task["group"])
+                if member is None and due:
+                    await self.refresh_group_list(current)
+                    member = await self.store.is_joined_group(current[0], task["group"])
+                if member is False and self.current_bot() == current:
+                    await self.store.finish(message_id, task, "not_in_group")
+                    continue
+            if not due:
                 continue
-            if not await self.store.retry_due(message_id, now):
-                continue
-            if current is None or (current == checked_connection and joined is None):
+            if current is None or member is None or self.current_bot() != current:
                 await self.store.defer(message_id, now)
                 continue
+            checked_connection = current
             try:
                 async with sending.limiter.slot():
-                    checked_connection = current
-                    joined = None
-                    if self.current_bot() == checked_connection:
-                        joined = await self.joined_groups(checked_connection[1])
                     # 查询群列表和等待限速期间，租约、订阅、任务有效期或连接都可能改变。
                     if not await self.store.renew():
                         self.active.clear()
@@ -203,7 +216,8 @@ class Worker:
                         continue
                     if not await self.store.has_matching_subscription(task):
                         continue
-                    # 等待限速期间也可能换号，必须重新取得连接并校验任务账号。
+                    # 等待限速时缓存可能到期或更新；锁内只读缓存，绝不请求 OneBot 群列表。
+                    member = await self.store.is_joined_group(checked_connection[0], task["group"])
                     current = self.current_bot()
                     if current is None:
                         await self.store.defer(message_id, now)
@@ -212,10 +226,10 @@ class Worker:
                     if not any(match["bot_id"] == bot_id for match in task["matches"]):
                         await self.store.finish(message_id, task, "account_changed")
                         continue
-                    if current != checked_connection or joined is None:
+                    if current != checked_connection or member is None:
                         await self.store.defer(message_id, now)
                         continue
-                    if task["group"] not in joined:
+                    if not member:
                         await self.store.finish(message_id, task, "not_in_group")
                         continue
                     response = await asyncio.wait_for(
